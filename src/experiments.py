@@ -115,6 +115,64 @@ def genie_decide(mod, ch, rx):
     return np.argmin(d2, axis=1)
 
 
+def mlsd_decide(mod, ch, rx, block=200, overlap=30):
+    """ISI 까지 포함해 '채널을 완전히 아는' 최대우도 열 검출(MLSD, Viterbi 알고리즘).
+    S4 의 진짜 기준선이다: genie_decide 는 ISI 를 모르는 척하므로 S4 에서는 하한이 아니다.
+
+    원리: y[n] = x[n] + h1·x[n-1] 이므로 관측 n 은 (직전 심볼 j, 현재 심볼 k) 쌍으로 결정된다.
+      E[j, k] = 잡음이 없을 때 (j, k) 가 만드는 수신점        ← Nsymbols × Nsymbols 표
+      가지 비용 = |관측 - E[j, k]|²   (잡음이 원형이 되도록 genie 와 같은 whitening 좌표에서 계산)
+    심볼 하나를 따로 판정하지 않고, 비용의 합이 최소가 되는 심볼 '열' 전체를 고른다.
+      metric[k] = '현재 심볼이 k 로 끝나는 경로' 중 최소 누적 비용
+      metric_new[k] = min_j ( metric[j] + 비용[j, k] ),  그때의 j 를 back 에 기록 → 끝에서부터 역추적
+    PA 비선형은 ISI 앞단(심볼별)이라 x 표에 미리 반영하면 되고, 상태 수는 Nsymbols 그대로다.
+
+    구현: Python 루프를 줄이려고 수신열을 block 심볼씩 잘라 모든 블록을 한꺼번에 처리한다.
+    블록 양쪽에 overlap 심볼을 덧붙여 계산하고 그 구간의 판정은 버린다(2-tap 채널에는 30 이면 충분)."""
+    pts = np.stack([mod.a0, mod.a1], axis=1)
+    K = mod.Nsymbols
+    x = Channel.rapp(pts, ch.rapp_Asat, ch.rapp_p) if ch.rapp_Asat is not None else pts   # PA 출력
+    ph = np.deg2rad(ch.iq_phase_deg)
+    M = np.array([[1.0, 0.0],
+                  [ch.iq_gain * np.sin(ph), ch.iq_gain * np.cos(ph)]])
+    Minv = np.linalg.inv(M)
+
+    def expected(xy):                       # PA 출력 좌표 → whitening 좌표의 수신점(잡음 없음)
+        return Channel.iq_imbalance(Channel.rotate(xy, ch.phase_deg), ch.iq_gain, ch.iq_phase_deg) @ Minv.T
+
+    E = np.stack([expected(x + ch.isi_h1 * x[j]) for j in range(K)])    # (K, K, 2) : [직전 j, 현재 k]
+    E0 = expected(x)                                                    # 맨 첫 심볼(직전 심볼 없음)
+    rw = rx @ Minv.T
+
+    n = len(rw)
+    starts = np.arange(0, n, block)
+    pos = starts[:, None] + np.arange(-overlap, block + overlap)[None, :]   # (B, T) 각 블록이 보는 위치
+    valid = (pos >= 0) & (pos < n)
+    obs = rw[np.clip(pos, 0, n - 1)]                                        # (B, T, 2)
+    B, T = pos.shape
+
+    metric = np.zeros((B, K))
+    back = np.zeros((T, B, K), dtype=np.int8)
+    for t in range(T):
+        o = obs[:, t]
+        bm = ((o[:, None, None, :] - E[None]) ** 2).sum(axis=3)             # (B, 직전, 현재)
+        first = pos[:, t] == 0                                              # 전체 열의 첫 심볼
+        if first.any():
+            bm[first] = ((o[first][:, None, :] - E0[None]) ** 2).sum(axis=2)[:, None, :]
+        bm[~valid[:, t]] = 0.0                                              # 열 바깥 = 정보 없음
+        total = metric[:, :, None] + bm
+        back[t] = np.argmin(total, axis=1)
+        metric = total.min(axis=1)
+
+    path = np.zeros((B, T), dtype=np.int64)                                 # 역추적
+    cur = np.argmin(metric, axis=1)
+    rows = np.arange(B)
+    for t in range(T - 1, -1, -1):
+        path[:, t] = cur
+        cur = back[t, rows, cur]
+    return path[:, overlap:overlap + block].ravel()[:n]
+
+
 # ======================================================================
 # 실험 1: BER vs Eb/No
 # ======================================================================
