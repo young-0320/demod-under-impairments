@@ -235,7 +235,10 @@ def run_regions(stage, EbNo_dB, n_train=20_000, n_show=4000, grid_n=300, epochs_
     rx_tr, y_tr = transmit(mod, ch, n_train, EbNo_dB)
     rx_show, y_show = transmit(mod, ch, n_show, EbNo_dB)
 
-    R = 1.7 * float(np.max(np.abs(np.concatenate([mod.a0, mod.a1]))))
+    # 그림 범위: 공칭 심볼점이 아니라 '실제로 수신된 점' 기준으로 잡는다.
+    # (공칭점 기준 ±1.7A 로 고정했더니 S2 에서 회전·IQ 이득으로 밀려난 군집이 그림 밖으로 잘렸다)
+    R = 1.12 * max(float(np.max(np.abs(np.concatenate([mod.a0, mod.a1])))),
+                   float(np.percentile(np.abs(rx_show), 99.9)))
     g = np.linspace(-R, R, grid_n)
     GX, GY = np.meshgrid(g, g)
     grid = np.stack([GX.ravel(), GY.ravel()], axis=1)
