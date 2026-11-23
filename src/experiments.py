@@ -4,11 +4,14 @@ experiments.py — 실험 실행 + 그래프 생성 (results/ 에 저장)
 실험 1  BER vs Eb/No          : 4단계 × 복조기 종류, 이론 곡선(AWGN 하한) 포함      → fig1_ber_vs_ebno.png
 실험 2  성상도 + 판정 영역    : 단계별 수신 성상도와 복조기 3종의 판정 영역 비교     → fig2_constellation_regions.png
 실험 3  학습 심볼 수 vs BER   : 파일럿을 몇 개나 보내야 학습 복조기가 수렴하는가     → fig3_train_size_vs_ber.png
+                                (파일럿 추첨을 여러 번 반복해 중앙값과 최소~최대 범위를 그린다)
 실험 4  학습 곡선             : softmax GD cost(PPT 'cost graph') 와 MLP loss        → fig4_learning_curves.png
-표      BER 수치표             : results/ber_table.csv, results/ber_results.json
+실험 5  윈도우 길이 × 모델    : S4 에서 기억(L=1,3,5)과 비선형(softmax/MLP)의 기여 분리  → fig5_window_ablation.png
+표      BER 수치표             : results/ber_table.csv, results/*.json
 
-실행:  python src/experiments.py            (전체, 수 분)
+실행:  python src/experiments.py            (전체, CPU 에서 20분 안팎)
        python src/experiments.py --quick    (빠른 확인용, 정밀도 낮음)
+       python src/experiments.py --only 35  (실험 3, 5 만)
 
 복조기 표기
   fixed        : 6주차 PPT 의 decode() (최근접 심볼점, 고정 임계값)
@@ -266,20 +269,35 @@ def run_regions(stage, EbNo_dB, n_train=20_000, n_show=4000, grid_n=300, epochs_
 # ======================================================================
 # 실험 3: 학습 심볼 수 vs BER
 # ======================================================================
-def run_train_size(stage, EbNo_dB, sizes, kinds, test_sym=400_000, epochs_scale=1.0, log=print):
+def run_train_size(stage, EbNo_dB, sizes, kinds, test_sym=400_000, n_rep=7, epochs_scale=1.0, log=print):
+    """파일럿 n 개로 학습했을 때의 BER. 같은 n 이라도 '어떤 파일럿이 뽑히느냐'에 따라 결과가 흔들리므로
+    파일럿 추첨을 n_rep 번 반복해서 중앙값(ber)과 최소·최대(ber_min, ber_max)를 함께 기록한다.
+    (한 번만 뽑으면 곡선이 들쭉날쭉해서 '몇 개면 충분한가'를 말할 수 없다 — 초기 버전의 문제)
+    모델 초기값 시드는 고정이라 반복 간 차이는 파일럿 추첨에서만 온다. 테스트 심볼은 모든 반복이 공유."""
     mod = make_modulation(stage["mod"], seed=SEED)
     ch = stage["channel"]
     rx_te, y_te = transmit(mod, ch, test_sym, EbNo_dB)
-    out = {"key": stage["key"], "name": stage["name"], "EbNo_dB": EbNo_dB, "sizes": sizes, "ber": {}}
+    out = {"key": stage["key"], "name": stage["name"], "EbNo_dB": EbNo_dB, "sizes": sizes,
+           "n_rep": n_rep, "test_sym": test_sym,
+           "ber": {}, "ber_min": {}, "ber_max": {}, "ber_all": {}}
     for label, kind, L in kinds:
-        bers = []
+        x_te = features(rx_te, L)
+        allb = []
         for n in sizes:
-            rx_tr, y_tr = transmit(mod, ch, n, EbNo_dB)
-            clf = make_demod(kind, mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr)
-            e = mod.countError(clf.predict(features(rx_te, L)), data=y_te)
-            bers.append(e / mod.number_of_bits)
-        out["ber"][label] = bers
-        log(f"  [{stage['key']} {label}] " + "  ".join(f"n={n}:{b:.2e}" for n, b in zip(sizes, bers)))
+            reps = []
+            for _ in range(n_rep):
+                rx_tr, y_tr = transmit(mod, ch, n, EbNo_dB)
+                clf = make_demod(kind, mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr)
+                reps.append(mod.countError(clf.predict(x_te), data=y_te) / mod.number_of_bits)
+            allb.append(reps)
+        a = np.array(allb)                                   # (len(sizes), n_rep)
+        out["ber_all"][label] = a.tolist()
+        out["ber"][label] = np.median(a, axis=1).tolist()
+        out["ber_min"][label] = a.min(axis=1).tolist()
+        out["ber_max"][label] = a.max(axis=1).tolist()
+        log(f"  [{stage['key']} {label}] median(min~max) of {n_rep}: " +
+            "  ".join(f"n={n}:{md:.2e}({lo:.1e}~{hi:.1e})" for n, md, lo, hi in
+                      zip(sizes, out["ber"][label], out["ber_min"][label], out["ber_max"][label])))
     out["fixed"] = mod.countError(mod.decide(rx_te), data=y_te) / mod.number_of_bits
     out["genie"] = mod.countError(genie_decide(mod, ch, rx_te), data=y_te) / mod.number_of_bits
     out["theory"] = float(mod.theory_ber(EbNo_dB))
@@ -425,20 +443,25 @@ def plot_train_size(ts_results, path):
     axes = np.atleast_1d(axes)
     for ax, res in zip(axes, ts_results):
         for label, bers in res["ber"].items():
-            b = np.array(bers, dtype=float)
-            b[b == 0] = np.nan
-            ax.loglog(res["sizes"], b, lw=1.6, ms=6, label=label, **STYLE[label])
+            st = STYLE[label]
+            ax.loglog(res["sizes"], bers, lw=1.6, ms=6, label=f"{label} (median)", **st)
+            ax.fill_between(res["sizes"], res["ber_min"][label], res["ber_max"][label],
+                            color=st["color"], alpha=0.15, lw=0)
+        lo = min(min(v) for v in res["ber_min"].values())
+        ylo, yhi = min(lo, res["genie"]) / 2, max(res["fixed"] * 3, 0.5)
         ax.axhline(res["fixed"], color="#444444", ls="-.", lw=1.2, label="fixed (no training)")
-        ax.axhline(res["genie"], color="#2ca02c", ls="-.", lw=1.2, label="genie (memoryless optimum)")
-        ax.axhline(res["theory"], color="k", ls=":", lw=1.2, label="theory (AWGN only)")
+        ax.axhline(res["genie"], color="#2ca02c", ls="-.", lw=1.2,
+                   label="genie, symbol-by-symbol" + (" (ignores ISI)" if res["key"] == "S4" else " (optimum)"))
+        if res["theory"] > ylo:                       # 그림 범위 밖이면 범례만 차지하므로 생략
+            ax.axhline(res["theory"], color="k", ls=":", lw=1.2, label="theory (AWGN only)")
         ax.set_title(f"{res['name']} @ {res['EbNo_dB']} dB", fontsize=10)
-        lo = min(min(v for v in bers if v > 0) for bers in res["ber"].values())
-        ax.set_ylim(min(lo, res["genie"]) / 3, max(res["fixed"] * 3, 0.5))
+        ax.set_ylim(ylo, yhi)
         ax.set_xlabel("학습(파일럿) 심볼 수")
         ax.set_ylabel("BER")
         ax.grid(True, which="both", alpha=0.3)
         ax.legend(fontsize=8)
-    fig.suptitle("실험 3. 학습 심볼 수에 따른 BER — 파일럿을 몇 개 보내야 하는가", fontsize=12)
+    n_rep = ts_results[0]["n_rep"]
+    fig.suptitle(f"실험 3. 학습 심볼 수에 따른 BER — 파일럿 추첨 {n_rep}회 반복 (선 = 중앙값, 띠 = 최소~최대)", fontsize=12)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -543,11 +566,13 @@ def main():
         sizes = [50, 100, 200, 500, 1000, 2000, 5000, 20000]
         if quick:
             sizes = [50, 200, 1000, 5000]
+        n_rep = 3 if quick else 7                  # 파일럿 추첨 반복 횟수
         ts = [
+            # S2 는 BER 이 2e-4 수준이라 테스트 심볼을 100만 개로 (오류 ~400개)
             run_train_size(STAGES[1], 8, sizes, [("softmax-2D", "softmax", 1), ("mlp-2D", "mlp", 1)],
-                           test_sym=100_000 if quick else 400_000, epochs_scale=es),
+                           test_sym=200_000 if quick else 1_000_000, n_rep=n_rep, epochs_scale=es),
             run_train_size(STAGES[3], 14, sizes, [("softmax-6D", "softmax", 3), ("mlp-6D", "mlp", 3)],
-                           test_sym=100_000 if quick else 400_000, epochs_scale=es),
+                           test_sym=100_000 if quick else 400_000, n_rep=n_rep, epochs_scale=es),
         ]
         with open(os.path.join(RESULTS, "train_size_results.json"), "w", encoding="utf-8") as f:
             json.dump(ts, f, ensure_ascii=False, indent=1)
