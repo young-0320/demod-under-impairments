@@ -5,3 +5,7 @@ __pycache__/
 # 영상 원본(인코딩 전)은 올리지 않는다. 제출용 mp4만 video/ 에 둔다.
 video/raw/
 .DS_Store
+
+# 로컬 실행 환경, 문서 생성용 작업 폴더 (제출물 아님)
+.venv/
+.work/

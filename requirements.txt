@@ -1,3 +1,6 @@
+# 하한만 지정한다 (Python 3.10 이상).
+# results/ 의 결과를 만들고 검증한 환경:
+#   Ubuntu 24.04, Python 3.13.12, numpy 2.5.5, scipy 1.18.1, matplotlib 3.11.2, torch 2.15.0 (CPU)
 numpy>=1.24
 scipy>=1.10
 matplotlib>=3.7
