@@ -16,8 +16,10 @@ experiments.py — 실험 실행 + 그래프 생성 (results/ 에 저장)
   mlp-2D       : MLP,        입력 (a0', a1')
   softmax-6D   : softmax 회귀, 입력 = (직전, 현재, 직후) 심볼의 (a0', a1')   ← S4 에서만
   mlp-6D       : MLP,        입력 = (직전, 현재, 직후) 심볼의 (a0', a1')   ← S4 에서만
-  genie        : 왜곡된 성상도 중심을 정확히 아는 최근접 판정 (무기억 왜곡의 도달 가능 하한)
-실험 5  윈도우 길이 × 모델    : S4 에서 기억(L=1,3,5)과 비선형(softmax/MLP)의 기여 분리  → fig5_window_ablation.png
+기준선 (학습 없이 채널을 '안다'고 가정한 검출기 — 학습 복조기가 어디까지 왔는지 재는 자)
+  genie        : 왜곡된 성상도 중심과 잡음 공분산을 아는 심볼별 최대우도 판정.
+                 무기억 왜곡(S2, S3)에서는 도달 가능한 하한. ISI 는 모르므로 S4 에서는 하한이 아니다.
+  mlsd         : ISI 까지 아는 최대우도 열 검출(Viterbi). S4 의 하한.                ← S4 에서만
 """
 import os
 import sys
@@ -181,10 +183,12 @@ def run_ber_sweep(stage, n_train=20_000, chunk=200_000, min_errors=200,
     mod = make_modulation(stage["mod"], seed=SEED)
     ch = stage["channel"]
     specs = demod_specs(stage["key"])
+    use_mlsd = ch.isi_h1 != 0.0          # ISI 가 있는 단계에서만 Viterbi 기준선을 같이 잰다
     out = {"key": stage["key"], "name": stage["name"], "mod": stage["mod"],
            "channel": repr(ch), "EbNo_dB": stage["EbNo_dB"],
            "ber": {label: [] for label, _, _ in specs},
            "genie": [],
+           "mlsd": [] if use_mlsd else None,
            "theory": [float(x) for x in mod.theory_ber(stage["EbNo_dB"])],
            "n_train": n_train}
 
@@ -199,9 +203,10 @@ def run_ber_sweep(stage, n_train=20_000, chunk=200_000, min_errors=200,
             else:
                 demods[label] = make_demod(kind, mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr)
 
-        # --- 테스트 : 가장 좋은 복조기도 오류가 min_errors 개 이상 모일 때까지 심볼 추가 ---
+        # --- 테스트 : 가장 좋은 복조기(와 MLSD 기준선)도 오류가 min_errors 개 이상 모일 때까지 심볼 추가 ---
         err = {label: 0 for label, _, _ in specs}
         err_genie = 0
+        err_mlsd = 0
         bits = 0
         while True:
             rx_te, y_te = transmit(mod, ch, chunk, EbNo_dB)
@@ -212,17 +217,23 @@ def run_ber_sweep(stage, n_train=20_000, chunk=200_000, min_errors=200,
                     pred = demods[label].predict(features(rx_te, L))
                 err[label] += mod.countError(pred)
             err_genie += mod.countError(genie_decide(mod, ch, rx_te))
+            if use_mlsd:
+                err_mlsd += mod.countError(mlsd_decide(mod, ch, rx_te))
             bits += mod.number_of_bits
             total_sym = bits // mod.Nbits
-            if min(err.values()) >= min_errors or total_sym >= max_symbols:
+            fewest = min(list(err.values()) + ([err_mlsd] if use_mlsd else []))
+            if fewest >= min_errors or total_sym >= max_symbols:
                 break
 
         for label in err:
             out["ber"][label].append(err[label] / bits)
         out["genie"].append(err_genie / bits)
+        if use_mlsd:
+            out["mlsd"].append(err_mlsd / bits)
         log(f"  [{stage['key']}] Eb/No={EbNo_dB:>2} dB  bits={bits:>8}  " +
             "  ".join(f"{l}={err[l] / bits:.2e}" for l in err) +
-            f"  genie={err_genie / bits:.2e}  theory={float(mod.theory_ber(EbNo_dB)):.2e}  ({time.time() - t0:.1f}s)")
+            f"  genie={err_genie / bits:.2e}" + (f"  mlsd={err_mlsd / bits:.2e}" if use_mlsd else "") +
+            f"  theory={float(mod.theory_ber(EbNo_dB)):.2e}  ({time.time() - t0:.1f}s)")
     return out
 
 
@@ -352,8 +363,15 @@ def plot_ber(results, path):
         if res["key"] != "S1":
             g = np.array(res["genie"], dtype=float)
             g[g == 0] = np.nan
-            ax.semilogy(x, g, color="#2ca02c", ls=(0, (6, 3)), lw=1.4, zorder=5,
-                        label="genie (ML detector, knows channel, ignores ISI)")
+            has_isi = res.get("mlsd") is not None
+            ax.semilogy(x, g, color="#2ca02c", ls=(0, (6, 3)), lw=2.2 if has_isi else 1.4, zorder=5,
+                        label="genie, symbol-by-symbol (ignores ISI)" if has_isi
+                        else "genie (ML detector, knows channel)")
+            if has_isi:
+                m = np.array(res["mlsd"], dtype=float)
+                m[m == 0] = np.nan
+                ax.semilogy(x, m, color="#9467bd", marker="D", ms=5, ls="-.", lw=1.6, zorder=5,
+                            label="MLSD (Viterbi, knows channel incl. ISI)")
         ax.set_title(res["name"] + "\n" + res["channel"], fontsize=10)
         ax.set_xlabel("Eb/No [dB]")
         ax.set_ylabel("BER")
@@ -477,10 +495,11 @@ def write_table(results, path):
     import csv
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["stage", "channel", "EbNo_dB", "theory", "genie"] + list(STYLE.keys()))
+        w.writerow(["stage", "channel", "EbNo_dB", "theory", "genie", "mlsd"] + list(STYLE.keys()))
         for res in results:
             for i, e in enumerate(res["EbNo_dB"]):
-                row = [res["key"], res["channel"], e, f"{res['theory'][i]:.3e}", f"{res['genie'][i]:.3e}"]
+                row = [res["key"], res["channel"], e, f"{res['theory'][i]:.3e}", f"{res['genie'][i]:.3e}",
+                       f"{res['mlsd'][i]:.3e}" if res.get("mlsd") is not None else ""]
                 for label in STYLE:
                     row.append(f"{res['ber'][label][i]:.3e}" if label in res["ber"] else "")
                 w.writerow(row)
