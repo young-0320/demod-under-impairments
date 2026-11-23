@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+.ipynb_checkpoints/
+# 영상 원본(인코딩 전)은 올리지 않는다. 제출용 mp4만 video/ 에 둔다.
+video/raw/
+.DS_Store
