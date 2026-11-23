@@ -1,0 +1,2 @@
+# 강의 배포 자료는 저장소에만 두고 제출용 zip(git archive)에는 넣지 않는다
+notes/ export-ignore
