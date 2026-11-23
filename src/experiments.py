@@ -7,11 +7,13 @@ experiments.py — 실험 실행 + 그래프 생성 (results/ 에 저장)
                                 (파일럿 추첨을 여러 번 반복해 중앙값과 최소~최대 범위를 그린다)
 실험 4  학습 곡선             : softmax GD cost(PPT 'cost graph') 와 MLP loss        → fig4_learning_curves.png
 실험 5  윈도우 길이 × 모델    : S4 에서 기억(L=1,3,5)과 비선형(softmax/MLP)의 기여 분리  → fig5_window_ablation.png
+실험 6  위상 오프셋 스윕      : 고정 판정이 몇 도까지 버티는가, 유도한 이론식과 맞는가   → fig6_phase_sweep.png
+실험 7  보는 범위 × 모델      : S4 에서 윈도우 MLP 와 1D CNN 을 같은 범위(5·9·13심볼)로 비교 → fig7_receptive_field.png
 표      BER 수치표             : results/ber_table.csv, results/*.json
 
 실행:  python src/experiments.py            (전체, CPU 에서 20분 안팎)
        python src/experiments.py --quick    (빠른 확인용, 정밀도 낮음)
-       python src/experiments.py --only 35  (실험 3, 5 만)
+       python src/experiments.py --only 67  (실험 6, 7 만)
 
 복조기 표기
   fixed        : 6주차 PPT 의 decode() (최근접 심볼점, 고정 임계값)
@@ -19,6 +21,7 @@ experiments.py — 실험 실행 + 그래프 생성 (results/ 에 저장)
   mlp-2D       : MLP,        입력 (a0', a1')
   softmax-6D   : softmax 회귀, 입력 = (직전, 현재, 직후) 심볼의 (a0', a1')   ← S4 에서만
   mlp-6D       : MLP,        입력 = (직전, 현재, 직후) 심볼의 (a0', a1')   ← S4 에서만
+  cnn          : 1D CNN (cnn.py). 수신 열 전체를 입력으로 받고 합성곱이 이웃을 본다   ← 실험 7 에서만
 기준선 (학습 없이 채널을 '안다'고 가정한 검출기 — 학습 복조기가 어디까지 왔는지 재는 자)
   genie        : 왜곡된 성상도 중심과 잡음 공분산을 아는 심볼별 최대우도 판정.
                  무기억 왜곡(S2, S3)에서는 도달 가능한 하한. ISI 는 모르므로 S4 에서는 하한이 아니다.
@@ -34,8 +37,10 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from modulation import make_modulation
 from channel import STAGES, Channel
+from modulation import Q
 from softmax_gd import SoftmaxGD
 from mlp import MLPDemod
+from cnn import CNNDemod
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join(ROOT, "results")
@@ -374,6 +379,85 @@ def run_window_ablation(stage, EbNo_dB, Ls=(1, 3, 5), n_train=20_000, test_sym=4
 
 
 # ======================================================================
+# 실험 6: 위상 오프셋 스윕 — 고정 판정은 몇 도까지 버티는가
+# ======================================================================
+def theory_fixed_ber_phase(theta_deg, EbNo_dB):
+    """위상 오프셋 θ 가 있는 QPSK 를 고정 판정으로 복조했을 때의 이론 BER.
+
+    유도 (심볼 (A, A) 하나만 보면 된다 — 나머지 셋은 대칭)
+      1) θ 만큼 회전하면 좌표는 ( A(cosθ - sinθ),  A(cosθ + sinθ) )
+      2) 고정 판정의 경계는 두 축이다. 회전된 점에서 세로축까지의 거리 = A(cosθ - sinθ),
+         가로축까지의 거리 = A(cosθ + sinθ).  θ 가 커지면 앞의 것이 0 으로 줄어든다.
+      3) 한 축 방향 잡음은 표준편차 σ = sqrt(No/2) 인 가우시안 → 거리 d 인 경계를 넘을 확률 = Q(d/σ).
+         QPSK 는 Eb = A² 이므로 A/σ = sqrt(2 Eb/No).
+      4) 축 하나를 넘으면 비트 하나가 틀린다(Gray 배치). 비트가 2개이므로 BER 은 두 확률의 평균.
+         BER = ½ [ Q( sqrt(2Eb/No)(cosθ - sinθ) ) + Q( sqrt(2Eb/No)(cosθ + sinθ) ) ]
+      검산: θ = 0 이면 Q(sqrt(2Eb/No)).  θ = 45° 이면 한 축 위에 놓여 그 비트가 반반 → BER ≈ 0.25."""
+    k = np.sqrt(2.0 * 10.0 ** (EbNo_dB / 10.0))
+    th = np.deg2rad(theta_deg)
+    return 0.5 * (Q(k * (np.cos(th) - np.sin(th))) + Q(k * (np.cos(th) + np.sin(th))))
+
+
+def run_phase_sweep(thetas, EbNo_dB=8.0, n_train=20_000, chunk=400_000, n_chunks=5, epochs_scale=1.0, log=print):
+    """QPSK 에 위상 오프셋만 준 채널에서 θ 를 바꿔 가며 고정 판정과 소프트맥스 회귀의 BER 을 잰다.
+    실험 1 의 S2 는 25° 한 점만 봤다. 여기서는 '몇 도부터 깨지는가'와 '이론식으로 설명되는가'를 본다."""
+    mod = make_modulation("QPSK", seed=SEED)
+    out = {"theta_deg": list(thetas), "EbNo_dB": EbNo_dB, "test_sym": chunk * n_chunks,
+           "fixed": [], "softmax": [], "theory_fixed": []}
+    for theta in thetas:
+        ch = Channel(phase_deg=theta)
+        rx_tr, y_tr = transmit(mod, ch, n_train, EbNo_dB)                 # 파일럿으로 학습
+        clf = make_demod("softmax", mod.Nsymbols, epochs_scale).fit(rx_tr, y_tr)
+        err_fixed = err_soft = bits = 0
+        for _ in range(n_chunks):                                         # 테스트는 새 심볼로, 나눠서
+            rx_te, _y = transmit(mod, ch, chunk, EbNo_dB)
+            err_fixed += mod.countError(mod.decide(rx_te))
+            err_soft += mod.countError(clf.predict(rx_te))
+            bits += mod.number_of_bits
+        out["fixed"].append(err_fixed / bits)
+        out["softmax"].append(err_soft / bits)
+        out["theory_fixed"].append(float(theory_fixed_ber_phase(theta, EbNo_dB)))
+        log(f"  [phase θ={theta:>2}°] fixed={err_fixed / bits:.3e} (theory {out['theory_fixed'][-1]:.3e})  "
+            f"softmax={err_soft / bits:.3e}")
+    out["theory_no_offset"] = float(theory_fixed_ber_phase(0.0, EbNo_dB))
+    return out
+
+
+# ======================================================================
+# 실험 7: S4 에서 '보는 범위'를 넓히면 — 윈도우 MLP vs 1D CNN
+# ======================================================================
+def run_receptive_field(stage, EbNo_dB, mlp_windows=(1, 3, 5, 9, 13), cnn_layers=(1, 2, 3), n_train=20_000,
+                        test_sym=400_000, epochs_scale=1.0, mlsd_sym=2_000_000, log=print):
+    """한 심볼을 판정할 때 이웃을 몇 개까지 보느냐(보는 범위)를 넓혀 가며 두 모델을 비교한다.
+      윈도우 MLP : 이웃 L 개의 수신점을 잘라 붙여 입력 (실험 5 의 연장, L 을 13 까지)
+      1D CNN     : 커널 5 인 합성곱 층을 1·2·3 개 쌓는다 → 보는 범위 5·9·13 심볼 (cnn.py)
+    데이터와 난수 순서는 실험 5 와 같아서 MLP 의 L=1,3,5 값과 MLSD 값은 실험 5 와 일치한다."""
+    mod = make_modulation(stage["mod"], seed=SEED)
+    ch = stage["channel"]
+    rx_tr, y_tr = transmit(mod, ch, n_train, EbNo_dB)
+    rx_te, y_te = transmit(mod, ch, test_sym, EbNo_dB)
+
+    def ber_of(pred):
+        return mod.countError(pred, data=y_te) / mod.number_of_bits
+
+    out = {"key": stage["key"], "name": stage["name"], "EbNo_dB": EbNo_dB,
+           "mlp_windows": list(mlp_windows), "cnn_layers": list(cnn_layers), "cnn_fields": [],
+           "ber": {"mlp": [], "cnn": []}, "fixed": ber_of(mod.decide(rx_te))}
+    for L in mlp_windows:
+        clf = make_demod("mlp", mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr)
+        out["ber"]["mlp"].append(ber_of(clf.predict(features(rx_te, L))))
+        log(f"  [{stage['key']} mlp window {L:>2} symbols] BER={out['ber']['mlp'][-1]:.3e}")
+    for n_layers in cnn_layers:
+        cnn = CNNDemod(mod.Nsymbols, n_layers=n_layers, steps=int(3000 * epochs_scale), seed=SEED).fit(rx_tr, y_tr)
+        out["cnn_fields"].append(cnn.receptive_field)
+        out["ber"]["cnn"].append(ber_of(cnn.predict(rx_te)))
+        log(f"  [{stage['key']} cnn {n_layers} conv layers = {cnn.receptive_field:>2} symbols] BER={out['ber']['cnn'][-1]:.3e}")
+    out["mlsd"], out["mlsd_errors"] = mlsd_ber(mod, ch, EbNo_dB, mlsd_sym)
+    log(f"  [{stage['key']} MLSD (Viterbi, knows channel)] BER={out['mlsd']:.3e}")
+    return out
+
+
+# ======================================================================
 # 그래프
 # ======================================================================
 def setup_matplotlib():
@@ -554,6 +638,45 @@ def plot_window_ablation(wa, path):
     plt.close(fig)
 
 
+def plot_phase_sweep(res, path):
+    plt = setup_matplotlib()
+    fig, ax = plt.subplots(figsize=(7.8, 4.8))
+    x = res["theta_deg"]
+    ax.semilogy(x, res["theory_fixed"], "k:", lw=1.6, label="fixed 이론식 (유도)")
+    ax.semilogy(x, res["fixed"], color="#444444", marker="s", ls="none", ms=6, label="fixed (측정)")
+    ax.semilogy(x, res["softmax"], color="#1f77b4", marker="o", lw=1.6, ms=6, label="softmax 회귀 (측정)")
+    ax.axhline(res["theory_no_offset"], color="#2ca02c", ls="-.", lw=1.2, label="위상 오프셋이 없을 때의 이론 BER")
+    ax.set_xlabel("위상 오프셋 θ [deg]")
+    ax.set_ylabel("BER")
+    ax.set_title(f"실험 6. 위상 오프셋에 따른 BER (QPSK, Eb/No = {res['EbNo_dB']:g} dB)", fontsize=10)
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def plot_receptive_field(res, path):
+    plt = setup_matplotlib()
+    fig, ax = plt.subplots(figsize=(7.8, 4.8))
+    ax.semilogy(res["mlp_windows"], res["ber"]["mlp"], color="#d62728", marker="^", lw=1.6, ms=7,
+                label="윈도우 MLP (이웃을 잘라 붙여 입력)")
+    ax.semilogy(res["cnn_fields"], res["ber"]["cnn"], color="#ff7f0e", marker="D", lw=1.6, ms=6,
+                label="1D CNN (커널 5 합성곱 1·2·3층)")
+    ax.axhline(res["fixed"], color="#444444", ls="-.", lw=1.2, label=f"fixed = {res['fixed']:.2e}")
+    ax.axhline(res["mlsd"], color="#9467bd", ls="--", lw=1.4, label=f"MLSD (Viterbi, 채널을 완전히 앎) = {res['mlsd']:.1e}")
+    ax.set_xticks(res["mlp_windows"])
+    ax.set_ylim(res["mlsd"] / 3, 1.0)
+    ax.set_xlabel("한 심볼을 판정할 때 보는 범위 [심볼 수]")
+    ax.set_ylabel("BER")
+    ax.set_title(f"실험 7. {res['name']} @ {res['EbNo_dB']} dB — 보는 범위를 넓히면", fontsize=10)
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8, loc="upper right")
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def write_table(results, path):
     import csv
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -575,7 +698,7 @@ def main():
     ap.add_argument("--only", default="", help="실행할 실험 번호들, 예: 12 또는 134 (기본 전체)")
     args = ap.parse_args()
     quick = args.quick
-    only = args.only or "12345"
+    only = args.only or "1234567"
     es = 0.4 if quick else 1.0                     # epochs scale
     t_all = time.time()
 
@@ -632,6 +755,22 @@ def main():
         with open(os.path.join(RESULTS, "window_ablation.json"), "w", encoding="utf-8") as f:
             json.dump(wa, f, ensure_ascii=False, indent=1)
         plot_window_ablation(wa, os.path.join(RESULTS, "fig5_window_ablation.png"))
+
+    if "6" in only:
+        print("=== 실험 6: 위상 오프셋 스윕 (QPSK) ===")
+        ps = run_phase_sweep([0, 5, 10, 15, 20, 25, 30, 35, 40, 45], EbNo_dB=8.0,
+                             n_chunks=1 if quick else 5, epochs_scale=es)
+        with open(os.path.join(RESULTS, "phase_sweep.json"), "w", encoding="utf-8") as f:
+            json.dump(ps, f, ensure_ascii=False, indent=1)
+        plot_phase_sweep(ps, os.path.join(RESULTS, "fig6_phase_sweep.png"))
+
+    if "7" in only:
+        print("=== 실험 7: 보는 범위 × 모델 (S4, MLP vs CNN) ===")
+        rf = run_receptive_field(STAGES[3], 14, test_sym=100_000 if quick else 400_000, epochs_scale=es,
+                                 mlsd_sym=400_000 if quick else 2_000_000)
+        with open(os.path.join(RESULTS, "receptive_field.json"), "w", encoding="utf-8") as f:
+            json.dump(rf, f, ensure_ascii=False, indent=1)
+        plot_receptive_field(rf, os.path.join(RESULTS, "fig7_receptive_field.png"))
 
     print(f"완료. 총 {time.time() - t_all:.0f}s. 결과: {RESULTS}")
 
