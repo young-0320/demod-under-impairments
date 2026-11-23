@@ -8,7 +8,7 @@ mlp.py — PyTorch MLP 복조기. 8주차 PPT(LeNet-5 MNIST 예제)의 코드 �
   4) Optimizer / Loss function      → optim.Adam, nn.CrossEntropyLoss
   5) Iteration for learning         → for epoch: train(...) / test(...)
 
-LeNet 과의 차이: 입력이 28×28 이미지가 아니라 (a0', a1') 2차원(또는 직전 심볼까지 4차원) 벡터라서
+LeNet 과의 차이: 입력이 28×28 이미지가 아니라 (a0', a1') 2차원(이웃 심볼을 넣으면 6·10차원) 벡터라서
 Conv2d/MaxPool 층이 없고 Linear + ReLU 만 쌓은 MLP 다. train()/test() 함수는 PPT 와 같은 구조.
 
 왜 MLP 가 softmax 회귀보다 강한가:
