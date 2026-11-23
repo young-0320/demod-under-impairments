@@ -89,6 +89,13 @@ def main():
                  ", ".join(f"{k} fixed {d[k]['fixed']} → softmax {d[k]['softmax-2D']}, mlp {d[k]['mlp-2D']}" for k in ("S2", "S3"))
                  + " (776비트 중)", ok))
 
+    # 6) 실험 6: 위상 스윕에서 고정 판정 측정값 vs 유도한 이론식
+    with open(os.path.join(RESULTS, "phase_sweep.json"), encoding="utf-8") as f:
+        ps = json.load(f)
+    dev = max(abs(m / t - 1) for m, t in zip(ps["fixed"], ps["theory_fixed"]))
+    rows.append(("이론식 검증", "위상 0~45° 에서 고정 판정 측정 BER 이 유도한 이론식과 15% 이내",
+                 f"최대 편차 {dev:.1%} (각도 {len(ps['fixed'])}개, 각 {ps['test_sym']:,}심볼)", dev <= 0.15))
+
     lines = [f"[{'달성' if ok else '미달'}] {what}: {crit}\n        측정: {res}" for what, crit, res, ok in rows]
     text = "\n".join(lines)
     print(text)
