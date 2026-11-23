@@ -322,21 +322,51 @@ def run_learning_curves(EbNo_map, n_train=20_000, epochs_scale=1.0):
 # ======================================================================
 # 실험 5: S4 에서 '기억(윈도우 길이)' 과 '비선형(모델)' 의 기여 분리
 # ======================================================================
+def mlsd_ber(mod, ch, EbNo_dB, n_sym, chunk=200_000):
+    """MLSD(Viterbi) 기준선의 BER. 메모리를 아끼려고 chunk 심볼씩 나눠 보낸다."""
+    err = bits = 0
+    for _ in range(max(1, n_sym // chunk)):
+        rx, _y = transmit(mod, ch, chunk, EbNo_dB)
+        err += mod.countError(mlsd_decide(mod, ch, rx))
+        bits += mod.number_of_bits
+    return err / bits, err
+
+
 def run_window_ablation(stage, EbNo_dB, Ls=(1, 3, 5), n_train=20_000, test_sym=400_000,
-                        epochs_scale=1.0, log=print):
+                        epochs_scale=1.0, softmax_epochs_long=20_000, mlsd_sym=2_000_000, log=print):
+    """S4 에서 윈도우 길이 L 과 모델(선형 softmax / 비선형 MLP)을 따로 바꿔 본다.
+    softmax 는 두 가지 반복 횟수로 학습한다.
+      softmax_short : 실험 1 과 같은 설정(800회)
+      softmax       : softmax_epochs_long 회 — cost 가 더 내려가지 않을 때까지 돌린 '선형 모델의 한계'
+    둘을 같이 두는 이유: 입력 차원이 커지면(L=5) 800회로는 경사하강법이 덜 수렴해서,
+    '선형이라 못 푸는 것'과 '덜 학습된 것'이 섞인다. MLP 의 개선율은 수렴한 softmax 와 비교해야 공정하다."""
     mod = make_modulation(stage["mod"], seed=SEED)
     ch = stage["channel"]
     rx_tr, y_tr = transmit(mod, ch, n_train, EbNo_dB)
     rx_te, y_te = transmit(mod, ch, test_sym, EbNo_dB)
+    ep_short = int(800 * epochs_scale)
     out = {"key": stage["key"], "name": stage["name"], "EbNo_dB": EbNo_dB, "Ls": list(Ls),
-           "ber": {"softmax": [], "mlp": []},
+           "softmax_epochs": [ep_short, softmax_epochs_long],
+           "ber": {"softmax_short": [], "softmax": [], "mlp": []},
+           "softmax_final_cost": {"softmax_short": [], "softmax": []},
            "fixed": mod.countError(mod.decide(rx_te), data=y_te) / mod.number_of_bits}
-    for kind in ["softmax", "mlp"]:
-        for L in Ls:
-            clf = make_demod(kind, mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr)
-            b = mod.countError(clf.predict(features(rx_te, L)), data=y_te) / mod.number_of_bits
-            out["ber"][kind].append(b)
-            log(f"  [{stage['key']} {kind} L={L} ({2 * L}D)] BER={b:.3e}")
+
+    def ber_of(clf, L):
+        return mod.countError(clf.predict(features(rx_te, L)), data=y_te) / mod.number_of_bits
+
+    for L in Ls:
+        for key, ep in [("softmax_short", ep_short), ("softmax", softmax_epochs_long)]:
+            clf = SoftmaxGD(mod.Nsymbols, learning_rate=2.0, epochs=ep, seed=SEED).fit(features(rx_tr, L), y_tr)
+            b = ber_of(clf, L)
+            out["ber"][key].append(b)
+            out["softmax_final_cost"][key].append(clf.cost_history[-1])
+            log(f"  [{stage['key']} softmax L={L} ({2 * L}D) {ep:>5} iters] cost={clf.cost_history[-1]:.4f}  BER={b:.3e}")
+    for L in Ls:
+        b = ber_of(make_demod("mlp", mod.Nsymbols, epochs_scale).fit(features(rx_tr, L), y_tr), L)
+        out["ber"]["mlp"].append(b)
+        log(f"  [{stage['key']} mlp L={L} ({2 * L}D)] BER={b:.3e}")
+    out["mlsd"], out["mlsd_errors"] = mlsd_ber(mod, ch, EbNo_dB, mlsd_sym)
+    log(f"  [{stage['key']} MLSD (Viterbi, knows channel)] BER={out['mlsd']:.3e}  ({out['mlsd_errors']} errors)")
     return out
 
 
@@ -492,23 +522,30 @@ def plot_learning_curves(lc, path):
 
 def plot_window_ablation(wa, path):
     plt = setup_matplotlib()
-    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    fig, ax = plt.subplots(figsize=(10.8, 5.0))
     xs = np.arange(len(wa["Ls"]))
-    w = 0.36
-    ax.bar(xs - w / 2, wa["ber"]["softmax"], w, color="#1f77b4", label="softmax 회귀 (선형)")
-    ax.bar(xs + w / 2, wa["ber"]["mlp"], w, color="#d62728", label="MLP (비선형)")
-    for i, (b1, b2) in enumerate(zip(wa["ber"]["softmax"], wa["ber"]["mlp"])):
-        ax.text(i - w / 2, b1 * 1.08, f"{b1:.2e}", ha="center", fontsize=8)
-        ax.text(i + w / 2, b2 * 1.08, f"{b2:.2e}", ha="center", fontsize=8)
+    w = 0.27
+    ep_s, ep_l = wa["softmax_epochs"]
+    bars = [("softmax_short", -w, dict(color="#aec7e8", hatch="//", edgecolor="#1f77b4"),
+             f"softmax 회귀, {ep_s:,}회 (실험 1 설정)"),
+            ("softmax", 0.0, dict(color="#1f77b4"), f"softmax 회귀, {ep_l:,}회 (수렴 = 선형의 한계)"),
+            ("mlp", w, dict(color="#d62728"), "MLP (비선형)")]
+    for key, dx, style, label in bars:
+        ax.bar(xs + dx, wa["ber"][key], w, label=label, **style)
+        for i, b in enumerate(wa["ber"][key]):
+            ax.text(i + dx, b * 1.12, f"{b:.2e}", ha="center", fontsize=7.5)
     ax.axhline(wa["fixed"], color="#444444", ls="-.", lw=1.2, label=f"fixed = {wa['fixed']:.2e}")
+    ax.axhline(wa["mlsd"], color="#9467bd", ls="--", lw=1.4,
+               label=f"MLSD (Viterbi, 채널을 완전히 앎) = {wa['mlsd']:.1e}")
     ax.set_yscale("log")
+    ax.set_ylim(wa["mlsd"] / 3, 1.0)
     ax.set_xticks(xs)
     ax.set_xticklabels([f"L={L}\n({2 * L}차원 입력)" for L in wa["Ls"]])
     ax.set_xlabel("입력 윈도우 길이 L (현재 심볼 ± (L-1)/2 개)")
     ax.set_ylabel("BER")
     ax.set_title(f"실험 5. {wa['name']} @ {wa['EbNo_dB']} dB — 기억(윈도우) vs 비선형(모델)의 기여", fontsize=10)
     ax.grid(True, which="both", axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=8, loc="center left", bbox_to_anchor=(1.01, 0.5))    # 막대를 가리지 않게 그림 밖에
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -586,7 +623,9 @@ def main():
     if "5" in only:
         print("=== 실험 5: 윈도우 길이 × 모델 (S4) ===")
         wa = run_window_ablation(STAGES[3], 14, Ls=(1, 3, 5),
-                                 test_sym=100_000 if quick else 400_000, epochs_scale=es)
+                                 test_sym=100_000 if quick else 400_000, epochs_scale=es,
+                                 softmax_epochs_long=4_000 if quick else 20_000,
+                                 mlsd_sym=400_000 if quick else 2_000_000)
         with open(os.path.join(RESULTS, "window_ablation.json"), "w", encoding="utf-8") as f:
             json.dump(wa, f, ensure_ascii=False, indent=1)
         plot_window_ablation(wa, os.path.join(RESULTS, "fig5_window_ablation.png"))
