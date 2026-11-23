@@ -64,7 +64,7 @@ python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\ac
 pip install -r requirements.txt        # numpy, scipy, matplotlib, torch (CPU면 충분)
 
 python src/modulation.py               # 자가검증: 정규직교성, AWGN BER vs 이론치 (수 초)
-python src/experiments.py --quick      # 전체 실험 빠른 확인 (약 4분, 정밀도 낮음)
+python src/experiments.py --quick      # 전체 실험 빠른 확인 (약 5분, 정밀도 낮음)
 python src/experiments.py              # 전체 실험 1~7 (위 환경에서 약 16분) → results/
 python src/experiments.py --only 67    # 실험 6, 7만 (약 1분)
 python src/demo.py                     # 메시지 송수신 데모 (약 30초) → 화면 + results/demo_output.txt
