@@ -6,9 +6,10 @@ demo.py — 발표용 실행 데모: 텍스트 메시지를 QPSK/16QAM 으로 �
   → 채널 단계(S1~S4) 통과 → fixed / softmax / MLP 복조 → 비트열 → 텍스트 복원
   학습 기반 복조기는 같은 채널·SNR 에서 보낸 파일럿 심볼(정답 아는 심볼) 20,000 개로 먼저 학습한다.
 
-실행:  python src/demo.py                 (모든 단계)
-       python src/demo.py --stage S3 --EbNo 12
-출력:  화면 + results/demo_output.txt
+실행:  python src/demo.py                 (모든 단계)  → 화면 + results/demo_output.txt
+       python src/demo.py --stage S3 --EbNo 12            → 화면만 (저장하려면 --out 경로)
+전체 실행 결과(demo_output.txt)를 일부 단계만 돌린 결과가 덮어쓰지 않도록,
+파일 저장은 기본 설정 전체 실행일 때만 자동으로 한다.
 """
 import os
 import sys
@@ -80,6 +81,7 @@ def main():
     ap.add_argument("--stage", default="all", help="S1~S4 또는 all")
     ap.add_argument("--EbNo", type=float, default=None)
     ap.add_argument("--message", default=os.path.join(ROOT, "data", "message.txt"))
+    ap.add_argument("--out", default=None, help="출력을 저장할 파일 (기본: 전체 실행일 때만 results/demo_output.txt)")
     args = ap.parse_args()
 
     with open(args.message, encoding="utf-8") as f:
@@ -95,9 +97,18 @@ def main():
     for st in stages:
         run_demo(st, args.EbNo if args.EbNo is not None else DEFAULT_EBNO[st["key"]], text, log)
 
-    os.makedirs(os.path.join(ROOT, "results"), exist_ok=True)
-    with open(os.path.join(ROOT, "results", "demo_output.txt"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    # 기본 설정으로 전 단계를 돌렸을 때만 results/demo_output.txt 를 갱신한다.
+    # (--stage/--EbNo 를 준 부분 실행이 전체 결과 파일을 덮어쓰던 문제 수정)
+    out = args.out
+    if out is None and args.stage == "all" and args.EbNo is None:
+        out = os.path.join(ROOT, "results", "demo_output.txt")
+    if out is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"\n[saved] {out}")
+    else:
+        print("\n[not saved] 부분 실행은 화면 출력만 한다. 저장하려면 --out 경로 지정")
 
 
 if __name__ == "__main__":
