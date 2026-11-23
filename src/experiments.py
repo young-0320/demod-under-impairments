@@ -337,7 +337,9 @@ def run_window_ablation(stage, EbNo_dB, Ls=(1, 3, 5), n_train=20_000, test_sym=4
     """S4 에서 윈도우 길이 L 과 모델(선형 softmax / 비선형 MLP)을 따로 바꿔 본다.
     softmax 는 두 가지 반복 횟수로 학습한다.
       softmax_short : 실험 1 과 같은 설정(800회)
-      softmax       : softmax_epochs_long 회 — cost 가 더 내려가지 않을 때까지 돌린 '선형 모델의 한계'
+      softmax_mid   : softmax_epochs_long 의 1/5 — 그림에는 안 그리고, 수렴 확인용으로 JSON 에만 남긴다
+      softmax       : softmax_epochs_long 회 — '선형 모델의 한계'로 쓰는 값
+                      (mid → long 에서 BER 이 거의 안 변하면 수렴한 것으로 본다)
     둘을 같이 두는 이유: 입력 차원이 커지면(L=5) 800회로는 경사하강법이 덜 수렴해서,
     '선형이라 못 푸는 것'과 '덜 학습된 것'이 섞인다. MLP 의 개선율은 수렴한 softmax 와 비교해야 공정하다."""
     mod = make_modulation(stage["mod"], seed=SEED)
@@ -345,17 +347,18 @@ def run_window_ablation(stage, EbNo_dB, Ls=(1, 3, 5), n_train=20_000, test_sym=4
     rx_tr, y_tr = transmit(mod, ch, n_train, EbNo_dB)
     rx_te, y_te = transmit(mod, ch, test_sym, EbNo_dB)
     ep_short = int(800 * epochs_scale)
+    ep_mid = softmax_epochs_long // 5
     out = {"key": stage["key"], "name": stage["name"], "EbNo_dB": EbNo_dB, "Ls": list(Ls),
-           "softmax_epochs": [ep_short, softmax_epochs_long],
-           "ber": {"softmax_short": [], "softmax": [], "mlp": []},
-           "softmax_final_cost": {"softmax_short": [], "softmax": []},
+           "softmax_epochs": [ep_short, softmax_epochs_long], "softmax_epochs_mid": ep_mid,
+           "ber": {"softmax_short": [], "softmax_mid": [], "softmax": [], "mlp": []},
+           "softmax_final_cost": {"softmax_short": [], "softmax_mid": [], "softmax": []},
            "fixed": mod.countError(mod.decide(rx_te), data=y_te) / mod.number_of_bits}
 
     def ber_of(clf, L):
         return mod.countError(clf.predict(features(rx_te, L)), data=y_te) / mod.number_of_bits
 
     for L in Ls:
-        for key, ep in [("softmax_short", ep_short), ("softmax", softmax_epochs_long)]:
+        for key, ep in [("softmax_short", ep_short), ("softmax_mid", ep_mid), ("softmax", softmax_epochs_long)]:
             clf = SoftmaxGD(mod.Nsymbols, learning_rate=2.0, epochs=ep, seed=SEED).fit(features(rx_tr, L), y_tr)
             b = ber_of(clf, L)
             out["ber"][key].append(b)
